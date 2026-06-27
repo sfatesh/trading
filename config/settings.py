@@ -112,10 +112,20 @@ class Settings:
     report_top_n: int = field(default_factory=lambda: _get_int("REPORT_TOP_N", 10))
 
     # --- API --------------------------------------------------------------
-    api_host: str = field(default_factory=lambda: os.getenv("API_HOST", "0.0.0.0"))
+    api_host: str = field(default_factory=lambda: os.getenv("API_HOST", "127.0.0.1"))
     api_port: int = field(default_factory=lambda: _get_int("API_PORT", 8000))
+    api_key: str = field(default_factory=lambda: os.getenv("API_KEY", ""))
 
     environment: str = field(default_factory=lambda: os.getenv("ENVIRONMENT", "development"))
+
+    # --- CORS -------------------------------------------------------------
+    cors_origins: List[str] = field(
+        default_factory=lambda: [
+            o.strip()
+            for o in os.getenv("CORS_ORIGINS", "").split(",")
+            if o.strip()
+        ]
+    )
 
     @property
     def telegram_configured(self) -> bool:

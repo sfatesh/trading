@@ -11,10 +11,13 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Security
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from starlette.status import HTTP_403_FORBIDDEN
 
 from config.logging_config import get_logger
 from config.settings import MARKETS, settings
@@ -202,6 +205,29 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# -- CORS: only allow explicitly configured origins (deny all by default) ------
+if settings.cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Authorization", "X-API-Key", "Content-Type"],
+    )
+
+# -- API key authentication ----------------------------------------------------
+_API_KEY_HEADER = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+async def verify_api_key(api_key: str = Security(_API_KEY_HEADER)) -> str:
+    """Reject requests without a valid API key when one is configured."""
+    if not settings.api_key:
+        # No key configured — auth disabled (development mode).
+        return ""
+    if api_key and api_key == settings.api_key:
+        return api_key
+    raise HTTPException(status_code=HTTP_403_FORBIDDEN, detail="Invalid or missing API key.")
+
 
 @app.get("/", tags=["System"], summary="Service identity")
 def root() -> dict:
@@ -224,6 +250,7 @@ def list_signals(
     market: Optional[str] = Query(None, description="Filter by market (INDIA/USA/CHINA)"),
     limit: int = Query(100, ge=1, le=500),
     db: Session = Depends(get_db),
+    _key: str = Depends(verify_api_key),
 ) -> List[Signal]:
     stmt = select(Signal)
     if market:
@@ -237,6 +264,7 @@ def list_signals(
 def top_signals(
     limit: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
+    _key: str = Depends(verify_api_key),
 ) -> List[Signal]:
     """Today's high-conviction setups (score >= the live-alert threshold)."""
     start = datetime.combine(date.today(), datetime.min.time())
@@ -251,7 +279,7 @@ def top_signals(
 
 @app.get("/signals/{symbol}", response_model=List[SignalOut], tags=["Signals"],
          summary="Signal history for a symbol")
-def signals_for_symbol(symbol: str, db: Session = Depends(get_db)) -> List[Signal]:
+def signals_for_symbol(symbol: str, db: Session = Depends(get_db), _key: str = Depends(verify_api_key)) -> List[Signal]:
     stmt = (
         select(Signal)
         .where(Signal.symbol == symbol.upper())
@@ -266,7 +294,7 @@ def signals_for_symbol(symbol: str, db: Session = Depends(get_db)) -> List[Signa
 # ----------------------------------------------------------------------------
 @app.get("/universe/{market}", response_model=UniverseOut, tags=["Analysis"],
          summary="List the scan universe for a market")
-def get_universe(market: str) -> UniverseOut:
+def get_universe(market: str, _key: str = Depends(verify_api_key)) -> UniverseOut:
     m = _validate_market(market)
     from scanner.universe import load_csv_universe
     symbols = load_csv_universe(m)
@@ -275,7 +303,7 @@ def get_universe(market: str) -> UniverseOut:
 
 @app.post("/scan", response_model=ScanResponse, tags=["Analysis"],
           summary="Run a market scan now")
-def run_scan(req: ScanRequest) -> ScanResponse:
+def run_scan(req: ScanRequest, _key: str = Depends(verify_api_key)) -> ScanResponse:
     """Scan a market on demand and return recommendations sorted by score.
 
     Hits the market-data provider, so it can take a few seconds. Keep `limit`
@@ -298,6 +326,7 @@ def run_symbol_backtest(
     market: str = Query("USA", description="INDIA/USA/CHINA"),
     period: str = Query("2y", description="History window, e.g. 1y, 2y, 5y"),
     entry_score: int = Query(70, ge=0, le=100, description="Minimum score to open a trade"),
+    _key: str = Depends(verify_api_key),
 ) -> BacktestOut:
     m = _validate_market(market)
     from backtesting.backtester import run_backtest
@@ -309,7 +338,7 @@ def run_symbol_backtest(
 
 @app.post("/alerts/run", response_model=MessageOut, tags=["Analysis"],
           summary="Run a live-alert sweep now")
-def run_alerts(force: bool = Query(False, description="Ignore market hours (for testing)")) -> MessageOut:
+def run_alerts(force: bool = Query(False, description="Ignore market hours (for testing)"), _key: str = Depends(verify_api_key)) -> MessageOut:
     from services.alert_service import scan_all_for_live_alerts
     fired = scan_all_for_live_alerts(force=force)
     return MessageOut(status="ok", detail=f"{len(fired)} live alert(s) fired.")
@@ -323,6 +352,7 @@ def run_alerts(force: bool = Query(False, description="Ignore market hours (for 
 def daily_reports(
     limit: int = Query(10, ge=1, le=60),
     db: Session = Depends(get_db),
+    _key: str = Depends(verify_api_key),
 ) -> List[DailyReport]:
     stmt = select(DailyReport).order_by(DailyReport.report_date.desc()).limit(limit)
     return list(db.scalars(stmt).all())
@@ -333,6 +363,7 @@ def daily_reports(
 def generate_report(
     send: bool = Query(False, description="Also dispatch to Telegram (if configured)"),
     db: Session = Depends(get_db),
+    _key: str = Depends(verify_api_key),
 ) -> DailyReport:
     """Run a full scan of every market and build/persist today's report.
 
@@ -353,13 +384,13 @@ def generate_report(
 # ----------------------------------------------------------------------------
 @app.get("/watchlist", response_model=List[WatchlistOut], tags=["Watchlist"],
          summary="List watchlist entries")
-def list_watchlist(db: Session = Depends(get_db)) -> List[Watchlist]:
+def list_watchlist(db: Session = Depends(get_db), _key: str = Depends(verify_api_key)) -> List[Watchlist]:
     return list(db.scalars(select(Watchlist).order_by(Watchlist.added_at.desc())).all())
 
 
 @app.post("/watchlist", response_model=WatchlistOut, status_code=201, tags=["Watchlist"],
           summary="Add a symbol to the watchlist")
-def add_watchlist(item: WatchlistIn, db: Session = Depends(get_db)) -> Watchlist:
+def add_watchlist(item: WatchlistIn, db: Session = Depends(get_db), _key: str = Depends(verify_api_key)) -> Watchlist:
     market = _validate_market(item.market)
     symbol = item.symbol.upper()
 
